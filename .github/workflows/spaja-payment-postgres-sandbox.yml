@@ -1,0 +1,95 @@
+name: SPAJA Payment Core - PostgreSQL sandbox
+
+on:
+  push:
+    branches:
+      - review/spaja-payment-postgres-20270101
+    paths:
+      - 'scripts/spaja-payment-core/**'
+      - '.github/workflows/spaja-payment-postgres-sandbox.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spaja-postgres-sandbox-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sandbox:
+    if: github.ref == 'refs/heads/review/spaja-payment-postgres-20270101'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: spaja_payment_sandbox
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: sandbox-only
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d spaja_payment_sandbox"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Checkout test revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Ensure PostgreSQL client
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client
+          fi
+          psql --version
+
+      - name: Verify disposable database identity
+        shell: bash
+        env:
+          PGPASSWORD: sandbox-only
+        run: |
+          set -euo pipefail
+          actual="$(psql -X -qAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55432 -U postgres -d spaja_payment_sandbox -c 'SELECT current_database()')"
+          test "$actual" = "spaja_payment_sandbox"
+          psql -X -qAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55432 -U postgres -d spaja_payment_sandbox -c 'SHOW server_version'
+
+      - name: SQLite regression (synthetic)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripts/spaja-payment-core -p 'test_*.py' -v 2>&1 | tee sqlite-results.txt
+          grep -Eq '^Ran 9 tests? in ' sqlite-results.txt
+          grep -qx 'OK' sqlite-results.txt
+
+      - name: PostgreSQL 17 integration (synthetic)
+        shell: bash
+        env:
+          SPAJA_PG_DISPOSABLE: 'YES'
+        run: |
+          set -euo pipefail
+          python3 scripts/spaja-payment-core/postgres/test_postgres.py 2>&1 | tee postgres-results.txt
+          grep -q '^Ran 10 tests in ' postgres-results.txt
+          grep -qx 'OK' postgres-results.txt
+
+      - name: Evidence in job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '## SPAJA PAYMENT CORE — synthetic sandbox only'
+            echo "Revision: ${GITHUB_SHA}"
+            for f in sqlite-results.txt postgres-results.txt; do
+              echo "### $f"
+              echo '```'
+              if [[ -f "$f" ]]; then cat "$f"; else echo 'NOT EXECUTED'; fi
+              echo '```'
+            done
+            echo 'No financial-provider calls, production migrations or deployment steps in this workflow.'
+          } >> "$GITHUB_STEP_SUMMARY"
