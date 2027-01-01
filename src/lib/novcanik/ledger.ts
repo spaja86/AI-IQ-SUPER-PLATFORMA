@@ -8,6 +8,7 @@
 //   - Idempotency key sprečava duple unose.
 
 import type { LedgerEntry, LedgerEntryType, LedgerDirection } from './types';
+import { exactUnits, fromUnits, roundNumber } from './precision';
 
 // ─── Validacija ───────────────────────────────────────────────────────────────
 
@@ -18,8 +19,8 @@ export function validateLedgerAmount(amount: number): { valid: boolean; reason?:
   if (amount <= 0) {
     return { valid: false, reason: 'Iznos mora biti pozitivan.' };
   }
-  if (amount > 1e24) {
-    return { valid: false, reason: 'Iznos premašuje maksimalnu granicu.' };
+  try { exactUnits(amount); } catch (error) {
+    return { valid: false, reason: error instanceof Error ? error.message : 'Neispravan iznos.' };
   }
   return { valid: true };
 }
@@ -28,7 +29,7 @@ export function validateLedgerAmount(amount: number): { valid: boolean; reason?:
  * Provjera da li bi debit operacija rezultirala negativnim stanjem.
  */
 export function canDebit(currentBalance: number, amount: number): boolean {
-  return currentBalance >= amount;
+  try { return currentBalance >= 0 && validateLedgerAmount(amount).valid && exactUnits(currentBalance) >= exactUnits(amount); } catch { return false; }
 }
 
 /**
@@ -40,20 +41,22 @@ export function applyLedgerEntry(
   direction: LedgerDirection,
   amount: number,
 ): number {
-  if (direction === 'credit') {
-    return roundLedger(currentBalance + amount);
+  const validation = validateLedgerAmount(amount);
+  if (!validation.valid) throw new RangeError(validation.reason);
+  if (currentBalance < 0) throw new RangeError('Stanje ne može biti negativno.');
+  const balance = exactUnits(currentBalance);
+  const delta = exactUnits(amount);
+  if (direction === 'credit') return fromUnits(balance + delta);
+  if (direction !== 'debit') throw new RangeError('Neispravan smer knjiženja.');
+  if (balance < delta) {
+    throw new Error(`Nedovoljno sredstava: raspoloživo=${currentBalance}, zahtevano=${amount}`);
   }
-  if (currentBalance < amount) {
-    throw new Error(
-      `Nedovoljno sredstava: raspoloživo=${currentBalance}, zahtevano=${amount}`,
-    );
-  }
-  return roundLedger(currentBalance - amount);
+  return fromUnits(balance - delta);
 }
 
 /** Zaokruži na 8 decimalnih mesta (max precisnosti). */
 export function roundLedger(value: number): number {
-  return Math.round(value * 1e8) / 1e8;
+  return roundNumber(value);
 }
 
 // ─── Double-entry provjera ────────────────────────────────────────────────────
@@ -74,8 +77,10 @@ export function validateDoubleEntry(pair: DoubleEntryPair): { valid: boolean; re
   if (pair.creditEntry.direction !== 'credit') {
     return { valid: false, reason: 'Druga stavka para mora biti credit.' };
   }
-  const diff = Math.abs(pair.debitEntry.amount - pair.creditEntry.amount);
-  if (diff > 1e-8) {
+  if (!validateLedgerAmount(pair.debitEntry.amount).valid || !validateLedgerAmount(pair.creditEntry.amount).valid) {
+    return { valid: false, reason: 'Neispravan iznos knjiženja.' };
+  }
+  if (exactUnits(pair.debitEntry.amount) !== exactUnits(pair.creditEntry.amount)) {
     return {
       valid: false,
       reason: `Debit=${pair.debitEntry.amount} i credit=${pair.creditEntry.amount} se ne podudaraju.`,
@@ -134,9 +139,11 @@ export function buildLedgerEntry(input: BuildLedgerEntryInput): Omit<LedgerEntry
 export function reconcileLedger(
   entries: Pick<LedgerEntry, 'direction' | 'amount'>[],
 ): number {
-  return entries.reduce((balance, entry) => {
-    return entry.direction === 'credit'
-      ? roundLedger(balance + entry.amount)
-      : roundLedger(balance - entry.amount);
-  }, 0);
+  const units = entries.reduce((balance, entry) => {
+    const validation = validateLedgerAmount(entry.amount);
+    if (!validation.valid) throw new RangeError(validation.reason);
+    if (entry.direction !== 'credit' && entry.direction !== 'debit') throw new RangeError('Neispravan smer knjiženja.');
+    return balance + (entry.direction === 'credit' ? exactUnits(entry.amount) : -exactUnits(entry.amount));
+  }, 0n);
+  return fromUnits(units);
 }

@@ -68,7 +68,8 @@ async function runTests(): Promise<void> {
   await test('validateLedgerAmount — validan iznos prolazi', () => {
     assert(validateLedgerAmount(100).valid === true, '100 je validan');
     assert(validateLedgerAmount(0.00000001).valid === true, '1 satoshi je validan');
-    assert(validateLedgerAmount(1e20).valid === true, 'veliki iznos je validan');
+    assert(validateLedgerAmount(10_000_000).valid === true, 'podržani veliki iznos je validan');
+    assert(validateLedgerAmount(1e20).valid === false, 'neprecizni iznos mora biti odbijen');
   });
 
   await test('validateLedgerAmount — nula je nevalidna', () => {
@@ -276,6 +277,27 @@ async function runTests(): Promise<void> {
       { direction: 'debit' as const, amount: 0.00000001 },
     ];
     assertClose(reconcileLedger(entries), 0.00000001, 1e-10, '1 satoshi ostatak');
+  });
+
+  await test('preciznost — iznos ispod jedinice se odbija', () => {
+    assert(!validateLedgerAmount(1e-9).valid, 'ne sme nastati knjiženje nula');
+    assertThrows(() => applyLedgerEntry(0, 'credit', 1e-9));
+  });
+  await test('preciznost — nedovoljno precizno veliko stanje se odbija', () => {
+    assertThrows(() => applyLedgerEntry(1e15, 'credit', 0.01));
+  });
+  await test('preciznost — kredit ne gubi jednu minimalnu jedinicu', () => {
+    assert(applyLedgerEntry(10_000_000, 'credit', 1e-8) === 10_000_000.00000001, 'tačan kredit');
+  });
+  await test('preciznost — razlika jedne minimalne jedinice nije uparena', () => {
+    assert(!validateDoubleEntry({debitEntry:{direction:'debit',amount:1,entryType:'transfer_out'}, creditEntry:{direction:'credit',amount:1.00000001,entryType:'transfer_in'}}).valid, 'tačna jednakost');
+  });
+  await test('preciznost — negativan iznos i NaN se odbijaju i direktno', () => {
+    assertThrows(() => applyLedgerEntry(10, 'credit', -1));
+    assertThrows(() => applyLedgerEntry(10, 'debit', NaN));
+  });
+  await test('preciznost — prekoračenje bezbedne granice nije zaokruženo', () => {
+    assertThrows(() => applyLedgerEntry(40_000_000, 'credit', 1e-8));
   });
 
   // ─── Rezultat ────────────────────────────────────────────────────────────
